@@ -1752,3 +1752,66 @@ def w8a8_block_fp8_matmul_w8a16(
     return C
 
 
+@triton.jit
+def _dequant_block_fp8_u8_kernel(
+    B,
+    Bs,
+    W,
+    N,
+    K,
+    stride_Bs_n,
+    stride_Bs_k,
+    GROUP_N: tl.constexpr,
+    GROUP_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = (offs_n[:, None] < N) & (offs_k[None, :] < K)
+    offs = offs_n[:, None].to(tl.int64) * K + offs_k[None, :]
+    u = tl.load(B + offs, mask=mask, other=0)
+    s = tl.load(
+        Bs
+        + (offs_n[:, None] // GROUP_N) * stride_Bs_n
+        + (offs_k[None, :] // GROUP_K) * stride_Bs_k,
+        mask=mask,
+        other=0.0,
+    )
+    w = _e4m3_u8_to_f32(u) * s
+    tl.store(W + offs, w.to(W.dtype.element_ty), mask=mask)
+
+
+def dequant_block_fp8_u8_to_bf16(
+    B: torch.Tensor, Bs: torch.Tensor, block_size: List[int]
+) -> torch.Tensor:
+    """Expand raw e4m3 bytes [N, K] and fp32 block scales into a bf16 [N, K] weight.
+
+    Same decode as the w8a16 GEMM; exact when the scales are powers of two (ue8m0).
+    """
+    N, K = B.shape
+    group_n, group_k = block_size
+    assert B.dtype == torch.uint8 and B.is_contiguous()
+    assert Bs.dtype == torch.float32
+    assert Bs.shape == (triton.cdiv(N, group_n), K // group_k), (
+        f"unexpected scale shape {tuple(Bs.shape)} for N={N}, K={K}, block={block_size}"
+    )
+    W = torch.empty((N, K), device=B.device, dtype=torch.bfloat16)
+    block_n, block_k = 32, 128
+    _dequant_block_fp8_u8_kernel[(triton.cdiv(N, block_n), triton.cdiv(K, block_k))](
+        B,
+        Bs,
+        W,
+        N,
+        K,
+        Bs.stride(0),
+        Bs.stride(1),
+        GROUP_N=group_n,
+        GROUP_K=group_k,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+    )
+    return W
+
+

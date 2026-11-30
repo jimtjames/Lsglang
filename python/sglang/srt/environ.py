@@ -1834,6 +1834,12 @@ class Envs:
     # kernel above it (DSPARK verify / prefill, compute-bound, where Ada's fp8 tensor
     # cores beat w8a16's bf16 math). Keep it below block_size * min_verify_batch.
     SGLANG_SM89_W8A16_MAX_M = EnvInt(4)
+    # SM8x dense block-fp8 linears with at least this many rows dequantize the
+    # weight to bf16 and use cuBLAS instead of the w8a16 Triton GEMM; 0 disables.
+    # Measured on CMP 170HX (GA100): crossover ~128 rows, 8.8x at 14.6K rows.
+    SGLANG_OPT_SM8X_W8A16_CUBLAS_MIN_M = EnvInt(256)
+    # While this file exists, the cuBLAS route above is skipped (runtime A/B).
+    SGLANG_TEST_SM8X_W8A16_CUBLAS_OFF_FILE = EnvStr(None)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Union
@@ -14,6 +15,7 @@ from sglang.kernels.ops.gemm.fp8_kernel import (
     w8a8_block_fp8_matmul_triton,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
+    dequant_block_fp8_u8_to_bf16,
     dequant_group_fp8_to_bf16,
     fp8_dot_supported,
     fp8_dtype,
@@ -1843,16 +1845,40 @@ def sm8_w8a16_block_fp8_linear(
     )
     input_2d = input.view(-1, input.shape[-1])
     output_shape = [*input.shape[:-1], weight.shape[0]]
-    output = w8a8_block_fp8_matmul_w8a16(
-        input_2d,
-        weight.view(torch.uint8),
-        weight_scale,
-        block_size,
-        output_dtype=input_2d.dtype,
-    )
+    if _sm8_w8a16_use_cublas(m=input_2d.shape[0], dtype=input_2d.dtype):
+        weight_bf16 = dequant_block_fp8_u8_to_bf16(
+            weight.view(torch.uint8), weight_scale, block_size
+        )
+        output = torch.nn.functional.linear(input_2d, weight_bf16)
+    else:
+        output = w8a8_block_fp8_matmul_w8a16(
+            input_2d,
+            weight.view(torch.uint8),
+            weight_scale,
+            block_size,
+            output_dtype=input_2d.dtype,
+        )
     if bias is not None:
         output += bias
     return output.view(*output_shape)
+
+
+def _sm8_w8a16_use_cublas(*, m: int, dtype: torch.dtype) -> bool:
+    # The in-kernel e4m3 decode runs on SM8x FP32 vector units once per M-tile, so
+    # the Triton GEMM tops out near the FP32 rate (~19 TFLOPS measured on a 74-SM
+    # GA100); dequant once + cuBLAS reaches ~190. Measured crossover is M ~= 128.
+    min_m = envs.SGLANG_OPT_SM8X_W8A16_CUBLAS_MIN_M.get()
+    if min_m <= 0 or m < min_m or dtype != torch.bfloat16:
+        return False
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    # Batch-invariant numerics need the same GEMM for every M.
+    if is_batch_invariant_mode_enabled() or os.environ.get(
+        "SGLANG_DETERMINISTIC_FP8", ""
+    ).lower() in ("1", "true", "yes"):
+        return False
+    off_file = envs.SGLANG_TEST_SM8X_W8A16_CUBLAS_OFF_FILE.get()
+    return not (off_file and os.path.exists(off_file))
 
 
 def triton_w8a8_block_fp8_linear(
