@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -258,6 +259,11 @@ from sglang.srt.utils.common import (
     super_chunk_loop_disabled,
 )
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.lk_moe_env import (
+    get_engram_lookahead_off_file,
+    is_engram_prefetch_enabled,
+    is_engram_prefill_lookahead_enabled,
+)
 
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 if _is_npu:
@@ -1293,6 +1299,11 @@ def deepseek_v4_engram_hash_ids(
 
 
 bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_ids)
+
+_ENGRAM_PREFETCH = is_engram_prefetch_enabled()
+_ENGRAM_PREFILL_LOOKAHEAD = is_engram_prefill_lookahead_enabled()
+# Checked once per prefill forward, so it toggles a running server.
+_ENGRAM_LOOKAHEAD_OFF_FILE = get_engram_lookahead_off_file()
 
 
 def _engram_image_token_id(config) -> Optional[int]:
@@ -4929,13 +4940,65 @@ class DeepseekV4Model(nn.Module):
                 tail_in_graph=tail_in_graph,
             )
         saved_full = None
-        hoisted_engram_kv = self._hoist_engram_kv(
-            hash_ids, forward_batch, num_tokens=input_ids.shape[0]
-        )
         # The HIP defer_post gate excludes residual readers. CUDA materializes
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
+        # NVMe Engram early issue: every layer's hash ids are known now, so
+        # publish them to the filler before layer 0. Later Engram layers'
+        # disk reads then overlap the layers in between instead of stalling
+        # at their own gate. Decode/verify only; the late-layer tail and
+        # prefill CP reshape the ids, so they keep the in-layer lookup.
+        engram_issued = False
+        if (
+            _ENGRAM_PREFETCH
+            and hash_ids is not None
+            and tail is None
+            and not cp_extend
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            for i in range(self.start_layer, self.end_layer):
+                engram = self.layers[i].engram
+                if engram is not None:
+                    engram_issued |= engram.prefetch(
+                        hash_ids[:, engram.layer_hash_index], forward_batch
+                    )
+        # The hoist would wait on every NVMe read before layer 0 (and its
+        # lookups would orphan the reads just issued), so issued reads keep
+        # the in-layer gates.
+        hoisted_engram_kv = (
+            None
+            if engram_issued
+            else self._hoist_engram_kv(
+                hash_ids, forward_batch, num_tokens=input_ids.shape[0]
+            )
+        )
+        # NVMe Engram prefill lookahead: after each Engram layer, read the next
+        # Engram layer's rows for the whole batch on a side stream so they
+        # overlap the layers in between. Prefill without CP only, and only for
+        # Engram layers before the late-layer tail (which re-rows hash_ids);
+        # graph capture never reaches it.
+        engram_lookahead = (
+            _ENGRAM_PREFILL_LOOKAHEAD
+            and hash_ids is not None
+            and not cp_extend
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not (
+                _ENGRAM_LOOKAHEAD_OFF_FILE
+                and os.path.exists(_ENGRAM_LOOKAHEAD_OFF_FILE)
+            )
+        )
+        engram_layers = [
+            i
+            for i in range(self.start_layer, self.end_layer)
+            if self.layers[i].engram is not None
+        ]
+        for i in engram_layers:
+            self.layers[i].engram.embed.drop_lookahead()
         state = mhc.HcState(hidden_states)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
@@ -5102,6 +5165,11 @@ class DeepseekV4Model(nn.Module):
                         before_engram,
                         hidden_states,
                     )
+                if engram_lookahead:
+                    later = [j for j in engram_layers if j > i]
+                    if later and (tail is None or later[0] < self.late_layer_start):
+                        nxt = self.layers[later[0]].engram
+                        nxt.embed.lookahead(hash_ids[:, nxt.layer_hash_index])
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
