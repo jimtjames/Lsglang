@@ -96,6 +96,7 @@ from sglang.srt.utils.common import (
     lk_nvme_cache_bytes,
 )
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+from sglang.srt.utils.lk_moe_env import is_engram_lookahead_debug
 
 logger = logging.getLogger(__name__)
 _SC_DEBUG = is_super_chunk_debug()
@@ -215,6 +216,19 @@ def compute_hash_multipliers(
         )
         rows.append(torch.tensor(values * 2 + 1))
     return torch.stack(rows)
+
+
+
+_LOOKAHEAD_STREAMS = {}
+_LOOKAHEAD_DEBUG = is_engram_lookahead_debug()
+
+
+def _lookahead_stream(device) -> torch.cuda.Stream:
+    """One side stream per device for NVMe Engram prefill lookahead."""
+    key = torch.device(device).index
+    if key not in _LOOKAHEAD_STREAMS:
+        _LOOKAHEAD_STREAMS[key] = torch.cuda.Stream(device=device)
+    return _LOOKAHEAD_STREAMS[key]
 
 
 class EngramLayout(msgspec.Struct, frozen=True):
@@ -1650,6 +1664,12 @@ class EngramEmbedding(nn.Module):
 # The NVMe arm serves the same rows from fd+pread, so it wins over every arm
 # that materializes a table; it is what replaced the host copy on the 256 GB arm.
         self.nvme_table = None
+        # NVMe early issue: (data_ptr, shape, stride, owned mask) of the ids
+        # prefetch() published; consumed by the matching _owned_rows call.
+        self._prefetched = None
+        # NVMe prefill lookahead: [base_ptr, shape, stride, rows, event,
+        # consumed] for a whole-batch lookup running on a side stream.
+        self._lookahead = None
         if is_lk_engram_nvme_enabled():
             from sglang.srt.layers.engram_nvme import (
                 NvmeEngramStore,
@@ -1925,9 +1945,185 @@ class EngramEmbedding(nn.Module):
             *indices.shape, self.dim, dtype=torch.bfloat16, device=indices.device
         )
 
+    def prefetch(self, indices: torch.Tensor) -> None:
+        """Publish this layer's NVMe row ids before the layer runs.
+
+        Only the plain _lookup path (every TP rank holds the same ids) is
+        prefetched; the layer later consumes it in _owned_rows when it passes
+        the very same id view. Anything else falls back to a normal lookup.
+        """
+        if self._prefetched is not None:
+            self.nvme_table.discard()
+            self._prefetched = None
+        if (
+            self.nvme_table is None
+            or self._shared
+            or indices.shape[0] == 0
+            or (self.tp_size > 1 and get_parallel().attn_dp_size > 1)
+        ):
+            return
+        owned = None
+        ids = indices
+        if self.tp_size > 1:
+            local = indices - self.row_start
+            owned = (local >= 0) & (local < self.rows)
+            ids = local.masked_fill(~owned, 0)
+        if self.nvme_table.issue(ids):
+            self._prefetched = (
+                indices.data_ptr(),
+                tuple(indices.shape),
+                tuple(indices.stride()),
+                owned,
+            )
+
+    def lookahead(self, indices: torch.Tensor) -> None:
+        """Prefill: read this layer's owned rows for the whole batch on a side
+        stream, so the disk reads overlap the layers before this one.
+
+        Only the per-rank shard is read there (unowned rows are zeroed); the
+        all-reduce stays on the forward stream in _lookup, so the side stream
+        never joins a collective. Super-chunk sub-chunks later consume row
+        slices of the same id view (see _take_lookahead).
+        """
+        self.drop_lookahead()
+        if (
+            self.nvme_table is None
+            or self._shared
+            or indices.shape[0] == 0
+            or indices.dim() != 2
+            or (self.tp_size > 1 and get_parallel().attn_dp_size > 1)
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return
+        main = torch.cuda.current_stream()
+        side = _lookahead_stream(indices.device)
+        rows = torch.empty(
+            (*indices.shape, self.dim), dtype=torch.bfloat16, device=indices.device
+        )
+        self._report_lookahead()
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            t_start = None
+            if _LOOKAHEAD_DEBUG:
+                t_start = torch.cuda.Event(enable_timing=True)
+                t_start.record(side)
+            ids, owned = indices, None
+            if self.tp_size > 1:
+                local = indices - self.row_start
+                owned = (local >= 0) & (local < self.rows)
+                ids = local.masked_fill(~owned, 0)
+            self.nvme_table.lookup(ids, out=rows, tick=False)
+            if owned is not None:
+                rows.masked_fill_(~owned.unsqueeze(-1), 0)
+            event = torch.cuda.Event(enable_timing=_LOOKAHEAD_DEBUG)
+            event.record(side)
+        # The forward stream owns both buffers; keep them alive until the side
+        # stream is done with them even if the lookahead is never consumed.
+        indices.record_stream(side)
+        rows.record_stream(side)
+        self._lookahead = [
+            indices.data_ptr(),
+            tuple(indices.shape),
+            tuple(indices.stride()),
+            rows,
+            event,
+            0,
+        ]
+        if _LOOKAHEAD_DEBUG:
+            self._la_dbg = {"start": t_start, "done": event, "rows": indices.shape[0], "waits": []}
+
+    def _report_lookahead(self) -> None:
+        """Log the previous lookahead's timing (debug): side-stream read time
+        and how long each consumer still waited for it."""
+        dbg = getattr(self, "_la_dbg", None)
+        self._la_dbg = None
+        if not dbg:
+            return
+        dbg["done"].synchronize()
+        read_ms = dbg["start"].elapsed_time(dbg["done"])
+        waits = [max(0.0, e.elapsed_time(dbg["done"])) for e in dbg["waits"]]
+        logger.info(
+            "[engram-lookahead] rows=%d side_read=%.0f ms consumer_wait=%s ms",
+            dbg["rows"], read_ms, ",".join(f"{w:.0f}" for w in waits) or "none",
+        )
+
+    def drop_lookahead(self) -> None:
+        pending, self._lookahead = self._lookahead, None
+        if pending is None:
+            return
+        if torch.cuda.is_current_stream_capturing():
+            # A capture must not wait on an event recorded outside it; drain
+            # the side stream on the host instead (never expected: every
+            # prefill consumes its lookahead in full).
+            pending[4].synchronize()
+            return
+        # The store's ring is stream-ordered: later lookups on the forward
+        # stream must not overtake the side stream's tickets.
+        torch.cuda.current_stream().wait_event(pending[4])
+
+    def _take_lookahead(self, indices: torch.Tensor):
+        """Rows for `indices` if they are a row slice of the lookahead's ids."""
+        pending = self._lookahead
+        if pending is None:
+            return None
+        base, shape, stride, rows, event, consumed = pending
+        dbg = getattr(self, "_la_dbg", None)
+        if dbg is not None:
+            arrive = torch.cuda.Event(enable_timing=True)
+            arrive.record(torch.cuda.current_stream())
+            dbg["waits"].append(arrive)
+        torch.cuda.current_stream().wait_event(event)
+        step = stride[0] * indices.element_size()
+        off = indices.data_ptr() - base
+        lo = off // step if step else -1
+        n = indices.shape[0]
+        if (
+            indices.dim() != 2
+            or tuple(indices.stride()) != stride
+            or tuple(indices.shape[1:]) != shape[1:]
+            or off < 0
+            or off % step
+            or lo + n > shape[0]
+        ):
+            self._lookahead = None
+            if dbg is not None:
+                logger.info("[engram-lookahead] MISMATCH off=%d step=%d n=%d shape=%s stride=%s got=%s/%s",
+                            off, step, n, shape, stride, tuple(indices.shape), tuple(indices.stride()))
+            return None
+        pending[5] = consumed + n
+        if pending[5] >= shape[0]:
+            self._lookahead = None
+            self.nvme_table.tick()
+        return rows[lo : lo + n]
+
+    def _take_prefetched(self, indices: torch.Tensor):
+        """The pending prefetch for exactly `indices`, or None (dropping a
+        stale one so its tickets are never merged into the wrong rows)."""
+        pending, self._prefetched = self._prefetched, None
+        if pending is None:
+            return None
+        if pending[:3] == (
+            indices.data_ptr(),
+            tuple(indices.shape),
+            tuple(indices.stride()),
+        ):
+            return pending
+        self.nvme_table.discard()
+        return None
+
     def _owned_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """Rows of `indices` this rank's shard holds, zero for the rest."""
         if self.nvme_table is not None:
+            ahead = self._take_lookahead(indices)
+            if ahead is not None:
+                return ahead
+            pending = self._take_prefetched(indices)
+            if pending is not None:
+                rows = self.nvme_table.complete()
+                owned = pending[3]
+                if owned is None:
+                    return rows
+                return rows.masked_fill(~owned.unsqueeze(-1), 0)
             if self.tp_size > 1:
                 # TP contract (see _lookup): each rank serves only its row
                 # shard; unowned rows must read zero so the all-reduce
@@ -2215,6 +2411,22 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+
+    def prefetch(
+        self, hash_ids: torch.Tensor, forward_batch: Optional[ForwardBatch] = None
+    ) -> None:
+        """Start this layer's NVMe row reads early (decode/verify forwards).
+
+        `hash_ids` must be the same view forward() will receive. The
+        super-chunk path splits the ids per sub-chunk, so it is not prefetched.
+        """
+        from sglang.srt.layers.attention.super_chunk_backend import (
+            super_chunk_token_plan,
+        )
+
+        if super_chunk_token_plan(forward_batch) is not None:
+            return
+        self.embed.prefetch(hash_ids)
 
     def forward(
         self,

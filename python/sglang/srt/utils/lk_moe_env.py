@@ -209,6 +209,26 @@ def is_engram_fault_loud() -> bool:
     return get_bool_env_var("LK_ENGRAM_FAULT_LOUD", default="true")
 
 
+def is_engram_prefetch_enabled() -> bool:
+    # Off restores the in-layer NVMe Engram lookup.
+    return get_bool_env_var("LK_ENGRAM_PREFETCH", default="true")
+
+
+def is_engram_prefill_lookahead_enabled() -> bool:
+    # Off disables the prefill side-stream Engram lookahead.
+    return get_bool_env_var("LK_ENGRAM_PREFILL_LOOKAHEAD", default="true")
+
+
+def is_engram_lookahead_debug() -> bool:
+    return get_bool_env_var("LK_ENGRAM_LOOKAHEAD_DEBUG", default="false")
+
+
+def get_engram_lookahead_off_file() -> str:
+    # A/B harness only: while this file exists, prefill skips the lookahead.
+    # Empty when unset.
+    return get_str_env_var("LK_ENGRAM_PREFILL_LOOKAHEAD_OFF_FILE")
+
+
 def get_ple_block_mb() -> int:
     # Override for the PLE short-conv block, in MB (0 = derive it from the
     # channel count). Byte conversion stays with the caller that owns the layout.
