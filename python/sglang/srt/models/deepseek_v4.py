@@ -1125,6 +1125,16 @@ def deepseek_v4_engram_hash_ids(hasher, input_ids: torch.Tensor) -> torch.Tensor
 
 bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_ids)
 
+# LK_ENGRAM_PREFETCH=0 restores the in-layer NVMe Engram lookup.
+_ENGRAM_PREFETCH = os.environ.get("LK_ENGRAM_PREFETCH", "1") != "0"
+# LK_ENGRAM_PREFILL_LOOKAHEAD=0 disables the prefill side-stream lookahead.
+_ENGRAM_PREFILL_LOOKAHEAD = (
+    os.environ.get("LK_ENGRAM_PREFILL_LOOKAHEAD", "1") != "0"
+)
+# A/B switch for a running server: while this file exists, prefill forwards
+# skip the lookahead (checked once per prefill forward).
+_ENGRAM_LOOKAHEAD_OFF_FILE = os.environ.get("LK_ENGRAM_PREFILL_LOOKAHEAD_OFF_FILE")
+
 
 def _prompt_rows_requested(fb) -> bool:
     """True when the batch must produce outputs for its prompt rows.
@@ -4313,6 +4323,50 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
+        # NVMe Engram early issue: every layer's hash ids are known now, so
+        # publish them to the filler before layer 0. Later Engram layers'
+        # disk reads then overlap the layers in between instead of stalling
+        # at their own gate. Decode/verify only; the late-layer tail and
+        # prefill CP reshape the ids, so they keep the in-layer lookup.
+        if (
+            _ENGRAM_PREFETCH
+            and hash_ids is not None
+            and tail is None
+            and not cp_extend
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            for i in range(self.start_layer, self.end_layer):
+                engram = self.layers[i].engram
+                if engram is not None:
+                    engram.prefetch(
+                        hash_ids[:, engram.layer_hash_index], forward_batch
+                    )
+        # NVMe Engram prefill lookahead: after each Engram layer, read the next
+        # Engram layer's rows for the whole batch on a side stream so they
+        # overlap the layers in between. Prefill without CP only, and only for
+        # Engram layers before the late-layer tail (which re-rows hash_ids);
+        # graph capture never reaches it.
+        engram_lookahead = (
+            _ENGRAM_PREFILL_LOOKAHEAD
+            and hash_ids is not None
+            and not cp_extend
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not (
+                _ENGRAM_LOOKAHEAD_OFF_FILE
+                and os.path.exists(_ENGRAM_LOOKAHEAD_OFF_FILE)
+            )
+        )
+        engram_layers = [
+            i
+            for i in range(self.start_layer, self.end_layer)
+            if self.layers[i].engram is not None
+        ]
+        for i in engram_layers:
+            self.layers[i].engram.embed.drop_lookahead()
         state = mhc.HcState(hidden_states)
         if _is_cuda:
             residual_batch.start(forward_batch)
@@ -4394,6 +4448,11 @@ class DeepseekV4Model(nn.Module):
                         before_engram,
                         hidden_states,
                     )
+                if engram_lookahead:
+                    later = [j for j in engram_layers if j > i]
+                    if later and (tail is None or later[0] < self.late_layer_start):
+                        nxt = self.layers[later[0]].engram
+                        nxt.embed.lookahead(hash_ids[:, nxt.layer_hash_index])
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)

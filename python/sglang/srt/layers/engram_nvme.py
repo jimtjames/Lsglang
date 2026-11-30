@@ -240,6 +240,8 @@ class NvmeEngramStore:
         self._warns = 0
         self._faults = 0
         self._loaded = set()
+        # (flat ids, shape) published by issue() and not yet merged by complete().
+        self._issued = None
         shard, (w_off, s_off) = checkpoint_table(model_path, layer_id, rows, dim)
         w_off += row_start * dim
         s_off += row_start * (dim // 32)  # scale blocks per row, as validated above
@@ -332,55 +334,105 @@ class NvmeEngramStore:
         out["bad_ids"] = bad_id
         return out
 
-    def lookup(self, indices):
+    def lookup(self, indices, out=None, tick=True):
+        """Rows for `indices` on the current stream. `out` (shape
+        [*indices.shape, 256], bf16) is filled in place when given; tick=False
+        skips the health check, whose .item() would block the host on this
+        stream (the prefill lookahead runs on a side stream and ticks later)."""
         import lk_moe
 
         count = indices.numel()
-        out = torch.empty(
-            (*indices.shape, 256), dtype=torch.bfloat16, device=indices.device
-        )
+        if out is None:
+            out = torch.empty(
+                (*indices.shape, 256), dtype=torch.bfloat16, device=indices.device
+            )
         if not count:
             return out
         if indices.dtype != torch.int64 or not indices.is_cuda:
             raise ValueError("Engram ids must be int64 CUDA ids")
-        stream = torch.cuda.current_stream().cuda_stream
         flat = indices.reshape(-1)
         rows = out.view(-1, 256)
         for off in range(0, count, _CHUNK):
             n = min(_CHUNK, count - off)
-            _nvme_lookup[(n,)](
-                flat[off:],
-                self._d_tk,
-                self._h_ring.data_ptr(),
-                self._h_cnt.data_ptr(),
-                self._stat,
-                self.row_hi,
-                _DTK_MASK,
-                num_warps=1,
-            )
-            lk_moe.nvme_gate(
-                self._h_cnt.data_ptr(),
-                self._err.data_ptr(),
-                _GATE_SOFT_US,
-                stream,
-                _GATE_RELEASE_ON_LIMIT,
-            )
-            _nvme_merge[(n,)](
-                flat[off:],
-                rows[off:],
-                self._d_tk,
-                self._h_stamp.data_ptr(),
-                self._h_stage.data_ptr(),
-                self._stat,
-                self.row_hi,
-                _DTK_MASK,
-                DIM=256,
-                BLK=32,
-                E8M0_ZERO=_E8M0_ZERO,
-                FP8_PTR=fp8_native_supported(),
-            )
+            self._publish(flat[off:], n)
+            self._gate_and_merge(flat[off:], rows[off:], n)
+        if tick:
+            self._tick()
+        return out
+
+    def tick(self):
+        self._tick()
+
+    # Split lookup for one-chunk batches (decode / verify). issue() publishes
+    # the ids as soon as they are known (the start of the forward), so the
+    # filler reads rows while earlier layers compute; complete() at the
+    # Engram layer only gates on the tickets and merges. Both halves are
+    # plain stream work, so CUDA-graph capture records them in that order.
+    def issue(self, indices) -> bool:
+        """Publish ids now; False means nothing was issued (use lookup())."""
+        count = indices.numel()
+        if not count or count > _CHUNK:
+            return False
+        if indices.dtype != torch.int64 or not indices.is_cuda:
+            raise ValueError("Engram ids must be int64 CUDA ids")
+        flat = indices.reshape(-1)
+        self._publish(flat, count)
+        self._issued = (flat, tuple(indices.shape))
+        return True
+
+    def complete(self):
+        """Gate on and merge the rows published by the last issue()."""
+        if self._issued is None:
+            raise RuntimeError("NVMe Engram complete() without a pending issue()")
+        flat, shape = self._issued
+        self._issued = None
+        out = torch.empty((*shape, 256), dtype=torch.bfloat16, device=flat.device)
+        self._gate_and_merge(flat, out.view(-1, 256), flat.numel())
         self._tick()
         return out
+
+    def discard(self):
+        """Forget a pending issue(). Its tickets were already published, so the
+        filler still serves them; a later gate waits for them too and nothing
+        merges their slots, which keeps the ring protocol intact."""
+        self._issued = None
+
+    def _publish(self, flat, n):
+        _nvme_lookup[(n,)](
+            flat,
+            self._d_tk,
+            self._h_ring.data_ptr(),
+            self._h_cnt.data_ptr(),
+            self._stat,
+            self.row_hi,
+            _DTK_MASK,
+            num_warps=1,
+        )
+
+    def _gate_and_merge(self, flat, rows, n):
+        import lk_moe
+
+        lk_moe.nvme_gate(
+            self._h_cnt.data_ptr(),
+            self._err.data_ptr(),
+            _GATE_SOFT_US,
+            torch.cuda.current_stream().cuda_stream,
+            _GATE_RELEASE_ON_LIMIT,
+        )
+        _nvme_merge[(n,)](
+            flat,
+            rows,
+            self._d_tk,
+            self._h_stamp.data_ptr(),
+            self._h_stage.data_ptr(),
+            self._stat,
+            self.row_hi,
+            _DTK_MASK,
+            DIM=256,
+            BLK=32,
+            E8M0_ZERO=_E8M0_ZERO,
+            FP8_PTR=fp8_native_supported(),
+        )
 
     def _tick(self):
         import lk_moe
