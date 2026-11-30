@@ -31,6 +31,31 @@ _SWA_PEER_MAPPED = Invariant("swa.peer_mapped", Bucket.FATAL_UNCONTAINABLE, IsTr
 _SWA_PEER_RELEASED = Invariant("swa.peer_released", Bucket.GUARD, IsTrue())
 
 
+def _preload_swa_free_kernel(allocator) -> None:
+    """Load get_and_clear_swa_pages_kernel while the GPU is idle.
+
+    The kernel first runs when the radix cache evicts SWA pages, i.e. only
+    once the SWA pool fills (after several requests). Its first launch makes
+    Triton call cuModuleLoadData; under the overlap scheduler that happens
+    while a decode step is in flight, and with lk_moe host mailboxes plus
+    NCCL on the other rank both TP ranks deadlock there. Running it once on a
+    scratch mapping at init loads the same specialisation (page_size stride,
+    int32/int64 ids, check flag) before any step is queued.
+    """
+    if _is_npu or not allocator.full_to_swa_index_mapping.is_cuda:
+        return
+    ps = allocator.page_size
+    device = allocator.full_to_swa_index_mapping.device
+    check = ps > 1 and allocator.swa_attn_allocator.debug_mode
+    scratch = torch.zeros(
+        2 * ps + 1, dtype=allocator.full_to_swa_index_mapping.dtype, device=device
+    )
+    for dtype in (torch.int64, torch.int32):
+        reps = torch.zeros(ps, dtype=dtype, device=device)[::ps]
+        get_and_clear_swa_pages(reps, scratch, ps, check_page_mappings=check)
+    torch.cuda.synchronize(device)
+
+
 class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     """Allocator for SWA hybrid KV cache."""
 
@@ -119,6 +144,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.swa_page_ids_group = []
 
         self._kvcache = kvcache
+        _preload_swa_free_kernel(self)
 
         # Per-request SWA ring: the paged SWA indices built here are unused and
         # SWA capacity is bounded by req slots, not tokens.
@@ -761,6 +787,7 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         self._kvcache = kvcache
         self.swa_attn_allocator.clear()
         self._kvcache.register_mapping(self.full_to_swa_index_mapping)
+        _preload_swa_free_kernel(self)
 
     def available_size(self):
         return self.swa_attn_allocator.available_size()
