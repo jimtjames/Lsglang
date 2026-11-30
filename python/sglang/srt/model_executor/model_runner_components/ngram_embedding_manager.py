@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.ngram_embedding import update_token_table
@@ -13,6 +15,30 @@ from sglang.srt.managers.schedule_batch import ForwardMode
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils.common import async_h2d
+from sglang.srt.utils.lk_moe_env import get_super_chunk_size
+
+# Cross-pass Engram carry: while a chunked prefill runs, the model reads the next
+# pass's first-Engram-layer rows from NVMe. Off with LK_ENGRAM_PREFILL_CARRY=0.
+_ENGRAM_CARRY = (
+    os.environ.get("LK_ENGRAM_PREFILL_CARRY", "1") != "0"
+    and os.environ.get("LK_ENGRAM_PREFILL_LOOKAHEAD", "1") != "0"
+)
+# Arbitrary floor; a small next pass reads too few rows to be worth a side read.
+_ENGRAM_CARRY_MIN_TOKENS = 1024
+
+
+class EngramNextPass(msgspec.Struct, frozen=True):
+    """The predicted next prefill pass of a single chunked request.
+
+    ``ids`` [n] int64 device token ids, ``history`` [1, n - 1] int32 oldest-first
+    predecessors of ``ids[0]``, ``start`` the absolute position of ``ids[0]``.
+    The scheduler may shorten the real pass (page rounding, memory), never extend
+    it, so the model only reuses rows whose hash ids match the real pass exactly.
+    """
+
+    ids: torch.Tensor
+    history: torch.Tensor
+    start: int
 
 if TYPE_CHECKING:
     from sglang.srt.layers.engram import EngramHasher
@@ -172,6 +198,8 @@ class NgramEmbeddingManager:
     def _prepare_engram_history(self, batch: ScheduleBatch) -> None:
         """Refresh extend predecessors after prefix hits, retraction, or slot reuse."""
         n1 = self.engram_hasher.max_ngram_size - 1
+        # A decode batch can be the same object as an earlier extend batch.
+        batch.engram_next = None
         if batch.forward_mode.is_prebuilt():
             # PD decode runs no EXTEND for this request, so the row its first
             # DECODE reads is written here: the n - 1 tokens before the one
@@ -206,6 +234,39 @@ class NgramEmbeddingManager:
         batch.engram_history = async_h2d(
             rows, dtype=torch.int32, device=self.engram_hasher.history.device
         ).view(len(rows), n1)
+        batch.engram_next = (
+            _plan_engram_next_pass(
+                batch=batch, n1=n1, device=self.engram_hasher.history.device
+            )
+            if _ENGRAM_CARRY
+            else None
+        )
+
+
+def _plan_engram_next_pass(
+    *, batch: ScheduleBatch, n1: int, device: torch.device
+) -> Optional[EngramNextPass]:
+    if len(batch.reqs) != 1:
+        return None
+    req = batch.reqs[0]
+    if req.multimodal_inputs is not None:
+        return None
+    fill = req.full_untruncated_fill_ids
+    start = batch.prefix_lens[0] + batch.extend_lens[0]
+    # Same per-forward budget the scheduler's prefill adder uses (scheduler.py).
+    cap = max(get_schedule().chunked_prefill_size or 0, get_super_chunk_size())
+    n = min(cap, len(fill) - start)
+    if n < _ENGRAM_CARRY_MIN_TOKENS:
+        return None
+    ids = torch.frombuffer(fill, dtype=torch.int64, offset=start * 8, count=n)
+    lo = max(0, start - n1)
+    history = [0] * (n1 - (start - lo)) + list(fill[lo:start])
+    pin = ids.pin_memory()
+    return EngramNextPass(
+        ids=pin.to(device, non_blocking=True),
+        history=async_h2d([history], dtype=torch.int32, device=device),
+        start=start,
+    )
 
 
 def update_ngram_token_table_after_sampling(

@@ -1134,6 +1134,9 @@ _ENGRAM_PREFILL_LOOKAHEAD = (
 # A/B switch for a running server: while this file exists, prefill forwards
 # skip the lookahead (checked once per prefill forward).
 _ENGRAM_LOOKAHEAD_OFF_FILE = os.environ.get("LK_ENGRAM_PREFILL_LOOKAHEAD_OFF_FILE")
+# A/B harness only: while this file exists the first Engram layer reads in-layer
+# again (no early start, no cross-pass carry); the layer-14 lookahead is unaffected.
+_ENGRAM_FIRST_AHEAD_OFF_FILE = os.environ.get("LK_ENGRAM_FIRST_AHEAD_OFF_FILE")
 
 
 def _prompt_rows_requested(fb) -> bool:
@@ -4212,6 +4215,20 @@ class DeepseekV4Model(nn.Module):
             hc_eps=self.hc_eps,
         )
 
+    def _carry_next_engram_pass(
+        self, forward_batch: ForwardBatch, first_engram: int
+    ) -> None:
+        # Read the next chunked-prefill pass's rows for the first Engram layer
+        # while this pass's remaining layers run; that pass adopts them on a match.
+        next_pass = forward_batch.engram_next
+        if next_pass is None:
+            return
+        next_hash = self.engram_hasher.hash_ahead(next_pass)
+        if next_hash is None:
+            return
+        first = self.layers[first_engram].engram
+        first.embed.carry_ahead(next_hash[:, first.layer_hash_index])
+
     def _check_late_layer_tail_readers(
         self, forward_batch: ForwardBatch, tail: LateLayerTail
     ) -> None:
@@ -4323,27 +4340,6 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
-        # NVMe Engram early issue: every layer's hash ids are known now, so
-        # publish them to the filler before layer 0. Later Engram layers'
-        # disk reads then overlap the layers in between instead of stalling
-        # at their own gate. Decode/verify only; the late-layer tail and
-        # prefill CP reshape the ids, so they keep the in-layer lookup.
-        if (
-            _ENGRAM_PREFETCH
-            and hash_ids is not None
-            and tail is None
-            and not cp_extend
-            and (
-                forward_batch.forward_mode.is_decode()
-                or forward_batch.forward_mode.is_target_verify()
-            )
-        ):
-            for i in range(self.start_layer, self.end_layer):
-                engram = self.layers[i].engram
-                if engram is not None:
-                    engram.prefetch(
-                        hash_ids[:, engram.layer_hash_index], forward_batch
-                    )
         # NVMe Engram prefill lookahead: after each Engram layer, read the next
         # Engram layer's rows for the whole batch on a side stream so they
         # overlap the layers in between. Prefill without CP only, and only for
@@ -4365,8 +4361,50 @@ class DeepseekV4Model(nn.Module):
             for i in range(self.start_layer, self.end_layer)
             if self.layers[i].engram is not None
         ]
+        first_engram = engram_layers[0] if engram_layers else None
+        lookahead_first = (
+            engram_lookahead
+            and first_engram is not None
+            and (tail is None or first_engram < self.late_layer_start)
+            and not (
+                _ENGRAM_FIRST_AHEAD_OFF_FILE
+                and os.path.exists(_ENGRAM_FIRST_AHEAD_OFF_FILE)
+            )
+        )
+        # Before anything else touches an Engram store's NVMe ring (the early
+        # issue below included): adopt or drop the previous pass's carry, and
+        # start the first Engram layer's reads so they overlap the layers before it.
         for i in engram_layers:
-            self.layers[i].engram.embed.drop_lookahead()
+            embed = self.layers[i].engram.embed
+            embed.drop_lookahead()
+            if not (lookahead_first and i == first_engram):
+                embed.drop_carry()
+        if lookahead_first:
+            first = self.layers[first_engram].engram
+            first_ids = hash_ids[:, first.layer_hash_index]
+            if not first.embed.adopt_carry(first_ids):
+                first.embed.lookahead(first_ids)
+        # NVMe Engram early issue: every layer's hash ids are known now, so
+        # publish them to the filler before layer 0. Later Engram layers'
+        # disk reads then overlap the layers in between instead of stalling
+        # at their own gate. Decode/verify only; the late-layer tail and
+        # prefill CP reshape the ids, so they keep the in-layer lookup.
+        if (
+            _ENGRAM_PREFETCH
+            and hash_ids is not None
+            and tail is None
+            and not cp_extend
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            for i in range(self.start_layer, self.end_layer):
+                engram = self.layers[i].engram
+                if engram is not None:
+                    engram.prefetch(
+                        hash_ids[:, engram.layer_hash_index], forward_batch
+                    )
         state = mhc.HcState(hidden_states)
         if _is_cuda:
             residual_batch.start(forward_batch)
@@ -4453,6 +4491,8 @@ class DeepseekV4Model(nn.Module):
                     if later and (tail is None or later[0] < self.late_layer_start):
                         nxt = self.layers[later[0]].engram
                         nxt.embed.lookahead(hash_ids[:, nxt.layer_hash_index])
+                    elif not later and lookahead_first:
+                        self._carry_next_engram_pass(forward_batch, first_engram)
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
@@ -4496,6 +4536,8 @@ class DeepseekV4Model(nn.Module):
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
                     )
+        if first_engram is not None:
+            self.layers[first_engram].engram.embed.fence_carry()
         if _is_cuda:
             state = residual_batch.read_output(
                 hidden_states, forward_batch, hc_boundary.FinalRead(), None

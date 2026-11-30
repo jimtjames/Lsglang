@@ -15,7 +15,7 @@ import mmap
 import os
 import re
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import numpy as np
@@ -61,6 +61,11 @@ from sglang.srt.utils.common import (
     is_lk_engram_nvme_enabled,
 )
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner_components.ngram_embedding_manager import (
+        EngramNextPass,
+    )
 
 logger = logging.getLogger(__name__)
 _SC_DEBUG = os.environ.get("LK_SC_DEBUG", "0") not in ("", "0")
@@ -166,6 +171,14 @@ def compute_hash_multipliers(
 
 _LOOKAHEAD_STREAMS = {}
 _LOOKAHEAD_DEBUG = os.environ.get("LK_ENGRAM_LOOKAHEAD_DEBUG", "0") == "1"
+
+
+def _wait_side_event(event: torch.cuda.Event) -> None:
+    # A capture must not wait on an event recorded outside it; drain on the host.
+    if torch.cuda.is_current_stream_capturing():
+        event.synchronize()
+    else:
+        torch.cuda.current_stream().wait_event(event)
 
 
 def _lookahead_stream(device) -> torch.cuda.Stream:
@@ -452,6 +465,32 @@ class EngramHasher(nn.Module):
             self.history[commit_rows] = (
                 last_tokens[:, : n - 1].flip(-1).to(self.history.dtype)
             )
+        return hash_ids
+
+    def hash_ahead(self, next_pass: EngramNextPass) -> Optional[torch.Tensor]:
+        """Hash ids of a future extend pass of one request; commits no history."""
+        ids = next_pass.ids
+        if not _cuda_kernels(ids):
+            return None
+        n = ids.shape[0]
+        hash_ids, _ = engram_hash_ids(
+            ids,
+            torch.arange(
+                next_pass.start, next_pass.start + n, dtype=torch.int64, device=ids.device
+            ),
+            mode=MODE_EXTEND,
+            history=next_pass.history,
+            token_map=self.token_map,
+            multipliers=self.multipliers,
+            primes=self.primes,
+            offsets=self.offsets,
+            pad_id=self.pad_id,
+            num_real=n,
+            row=torch.zeros(n, dtype=torch.int64, device=ids.device),
+            starts=torch.zeros(1, dtype=torch.int64, device=ids.device),
+            image_token_id=self.image_token_id,
+            mm_pad_shift=MM_PAD_SHIFT_VALUE,
+        )
         return hash_ids
 
     def _torch_hash_ids(
@@ -980,6 +1019,7 @@ class EngramEmbedding(nn.Module):
     ):
         super().__init__()
         self.dim = dim
+        self.layer_id = layer_id
         self.tp_size = get_parallel().tp_size
         tp_rank = get_parallel().tp_rank
         self.row_start, row_end = shard_range(
@@ -994,6 +1034,9 @@ class EngramEmbedding(nn.Module):
         # NVMe prefill lookahead: [base_ptr, shape, stride, rows, event,
         # consumed] for a whole-batch lookup running on a side stream.
         self._lookahead = None
+        # Cross-pass carry: (ids, rows, event) read for the NEXT prefill pass;
+        # adopted only by a pass whose ids match (adopt_carry).
+        self._carry = None
         if is_lk_engram_nvme_enabled():
             from sglang.srt.layers.engram_nvme import (
                 NvmeEngramStore,
@@ -1208,6 +1251,24 @@ class EngramEmbedding(nn.Module):
         slices of the same id view (see _take_lookahead).
         """
         self.drop_lookahead()
+        read = self._side_read(indices)
+        if read is None:
+            return
+        rows, event, t_start = read
+        self._lookahead = [
+            indices.data_ptr(),
+            tuple(indices.shape),
+            tuple(indices.stride()),
+            rows,
+            event,
+            0,
+        ]
+        if _LOOKAHEAD_DEBUG:
+            self._la_dbg = {"start": t_start, "done": event, "rows": indices.shape[0], "waits": []}
+
+    def _side_read(self, indices: torch.Tensor):
+        """(rows, done event, debug start event) of this rank's owned rows of
+        `indices`, read on the side stream; None when the store cannot."""
         if (
             self.nvme_table is None
             or self._shared
@@ -1216,7 +1277,7 @@ class EngramEmbedding(nn.Module):
             or (self.tp_size > 1 and get_parallel().attn_dp_size > 1)
             or torch.cuda.is_current_stream_capturing()
         ):
-            return
+            return None
         main = torch.cuda.current_stream()
         side = _lookahead_stream(indices.device)
         rows = torch.empty(
@@ -1240,19 +1301,61 @@ class EngramEmbedding(nn.Module):
             event = torch.cuda.Event(enable_timing=_LOOKAHEAD_DEBUG)
             event.record(side)
         # The forward stream owns both buffers; keep them alive until the side
-        # stream is done with them even if the lookahead is never consumed.
+        # stream is done with them even if the read is never consumed.
         indices.record_stream(side)
         rows.record_stream(side)
+        return rows, event, t_start
+
+    def carry_ahead(self, indices: torch.Tensor) -> None:
+        """Prefill: read the rows of the NEXT pass's ids on the side stream."""
+        self.drop_carry()
+        read = self._side_read(indices)
+        if read is not None:
+            self._carry = (indices, read[0], read[1])
+
+    def fence_carry(self) -> None:
+        """Order the forward stream after the carry's tickets, so no later
+        forward (a CUDA-graph replay included) can interleave with them."""
+        if self._carry is not None:
+            _wait_side_event(self._carry[2])
+
+    def drop_carry(self) -> None:
+        carry, self._carry = self._carry, None
+        if carry is not None:
+            _wait_side_event(carry[2])
+
+    def adopt_carry(self, indices: torch.Tensor) -> bool:
+        """Turn the carry into this pass's lookahead if `indices` is a prefix
+        of the ids it read; otherwise drop it. Syncs the host once."""
+        carry, self._carry = self._carry, None
+        if carry is None:
+            return False
+        ids, rows, event = carry
+        n = indices.shape[0]
+        match = (
+            indices.dim() == 2
+            and tuple(ids.shape[1:]) == tuple(indices.shape[1:])
+            and n <= ids.shape[0]
+            and bool(torch.equal(ids[:n], indices))
+        )
+        if _LOOKAHEAD_DEBUG:
+            logger.info(
+                "[engram-carry] layer %d %s rows=%d carried=%d",
+                self.layer_id, "adopted" if match else "MISMATCH", n, ids.shape[0],
+            )
+        if not match:
+            _wait_side_event(event)
+            return False
+        self.drop_lookahead()
         self._lookahead = [
             indices.data_ptr(),
             tuple(indices.shape),
             tuple(indices.stride()),
-            rows,
+            rows[:n],
             event,
             0,
         ]
-        if _LOOKAHEAD_DEBUG:
-            self._la_dbg = {"start": t_start, "done": event, "rows": indices.shape[0], "waits": []}
+        return True
 
     def _report_lookahead(self) -> None:
         """Log the previous lookahead's timing (debug): side-stream read time
